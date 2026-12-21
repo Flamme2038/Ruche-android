@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<title>Ruche</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="claude:search" content="Ruche : jeu idle de stratégie sur plateau hexagonal où l'on place des cellules Fleur, Champignon et Abeille qui produisent du nectar et profitent de synergies entre voisines. On peut améliorer et déplacer les cellules, et on gagne du nectar même hors ligne. Style chaleureux brun/miel/rose, inspiré d'une ruche d'abeilles.">
+<style>
+:root{
+  --bg:#1E1A16; --grid-bg:#3A322A; --grid-line:#8C735B;
+  --flower:#F28AB2; --mushroom:#C8553D; --bee:#F2B134; --queen:#9B6BFF;
+  --text:#FFF4E5; --text2:#B9AA98; --button:#E6A93D; --ok:#72D69A; --err:#E66B64;
+  --panel:#2A241E;
+  color-scheme: dark;
+}
+*{box-sizing:border-box;}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--text);
+  font-family:'Nunito',system-ui,sans-serif;
+  padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);}
+body{display:flex;flex-direction:column;height:100%;overflow:hidden;}
+header{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;}
+h1{font-family:'Fredoka',system-ui,sans-serif;font-size:22px;margin:0;}
+.stats{text-align:right;font-size:14px;color:var(--text2);}
+.stats b{color:var(--text);font-size:17px;}
+#status{margin:0 16px 6px;font-size:13px;color:var(--text2);min-height:16px;}
+#board{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;}
+svg{max-width:100%;max-height:100%;touch-action:manipulation;}
+.hex{fill:var(--grid-bg);stroke:var(--grid-line);stroke-width:2;}
+.hex.empty-target{stroke:var(--ok);stroke-width:3;}
+.hex.active{fill:#514437;}
+footer{padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));}
+.row{display:flex;gap:8px;margin-bottom:8px;}
+button{flex:1;background:var(--button);color:var(--bg);border:none;border-radius:10px;
+  padding:10px 4px;font-size:13px;font-weight:700;font-family:inherit;}
+button:disabled{opacity:0.4;}
+button.secondary{background:#4a4036;color:var(--text);}
+#panel{position:fixed;inset:auto 0 0 0;background:var(--panel);border-radius:16px 16px 0 0;
+  padding:16px 18px calc(16px + env(safe-area-inset-bottom,0px));transform:translateY(100%);
+  transition:transform .2s ease;box-shadow:0 -4px 16px rgba(0,0,0,.4);}
+#panel.show{transform:translateY(0);}
+#panel h2{margin:0 0 6px;font-size:18px;}
+#panel p{margin:0 0 10px;font-size:14px;color:var(--text2);white-space:pre-line;}
+</style>
+</head>
+<body>
+<header>
+  <h1>🐝 Ruche</h1>
+  <div class="stats">🍯 <b id="nectar">10</b><br>⚙️ <span id="prod">0.00</span>/s</div>
+</header>
+<div id="status">Choisis une cellule à placer.</div>
+<div id="board"><svg id="svg" viewBox="-180 -175 360 350"></svg></div>
+<footer>
+  <div class="row">
+    <button onclick="selectType('flower')">🌸 Fleur (10)</button>
+    <button onclick="selectType('mushroom')">🍄 Champ. (25)</button>
+    <button onclick="selectType('bee')">🐝 Abeille (50)</button>
+  </div>
+  <div class="row"><button class="secondary" onclick="cancelAll()">Annuler</button></div>
+</footer>
+<div id="panel">
+  <h2 id="p-title"></h2>
+  <p id="p-detail"></p>
+  <div class="row">
+    <button onclick="doUpgrade()">Améliorer</button>
+    <button onclick="doMove()">Déplacer</button>
+    <button class="secondary" onclick="closePanel()">Fermer</button>
+  </div>
+</div>
+<script>
+const RADIUS=2, HEX=40;
+const COST={flower:10,mushroom:25,bee:50};
+const BASE_PROD={flower:1,mushroom:2,bee:4};
+const NAMES={flower:'Fleur',mushroom:'Champignon',bee:'Abeille'};
+const COLOR={flower:'var(--flower)',mushroom:'var(--mushroom)',bee:'var(--bee)'};
+const DIRS=[[1,0],[1,-1],[0,-1],[-1,0],[-1,1],[0,1]];
+const MAX_OFFLINE=28800;
+
+function allCells(){const r=[];for(let q=-RADIUS;q<=RADIUS;q++)for(let rr=-RADIUS;rr<=RADIUS;rr++){if(Math.abs(q)<=RADIUS&&Math.abs(rr)<=RADIUS&&Math.abs(q+rr)<=RADIUS)r.push([q,rr]);}return r;}
+function neighbors([q,r]){return DIRS.map(([dq,dr])=>[q+dq,r+dr]).filter(([q2,r2])=>Math.abs(q2)<=RADIUS&&Math.abs(r2)<=RADIUS&&Math.abs(q2+r2)<=RADIUS);}
+function toPixel([q,r]){return [Math.sqrt(3)*HEX*(q+r/2), 1.5*HEX*r];}
+function key(p){return p[0]+','+p[1];}
+
+let state={nectar:10,cells:{},savedAt:0};
+let selectedType='';
+let moveFrom=null;
+let infoPos=null;
+
+function load(){
+  try{
+    const raw=localStorage.getItem('ruche-save');
+    if(raw){
+      const d=JSON.parse(raw);
+      state.nectar=d.nectar??10; state.cells=d.cells??{}; state.savedAt=d.savedAt??0;
+      const prod=totalProduction();
+      if(state.savedAt>0){
+        const now=Math.floor(Date.now()/1000);
+        const elapsed=Math.min(Math.max(now-state.savedAt,0),MAX_OFFLINE);
+        const gain=prod*elapsed;
+        if(gain>0){state.nectar+=gain; setStatus(`Bon retour ! +${gain.toFixed(1)} nectar gagné pendant ton absence.`);}
+      }
+    }
+  }catch(e){}
+  state.savedAt=Math.floor(Date.now()/1000);
+}
+function save(){
+  try{state.savedAt=Math.floor(Date.now()/1000);localStorage.setItem('ruche-save',JSON.stringify(state));}catch(e){}
+}
+
+function cellProd(cell){
+  const base=BASE_PROD[cell.type]*Math.pow(1.5,cell.level-1);
+  return base*(1+synergyBonus(cell));
+}
+function synergyBonus(cell){
+  let flowerN=0,beeN=0;
+  for(const n of neighbors(cell.pos)){
+    const nc=state.cells[key(n)]; if(!nc) continue;
+    if(nc.type==='flower') flowerN++; else if(nc.type==='bee') beeN++;
+  }
+  let bonus=0;
+  if(cell.type==='flower'){
+    if(flowerN>=2) bonus+=0.20; else if(flowerN===1) bonus+=0.10;
+    if(beeN>0) bonus+=0.15*beeN;
+  } else if(cell.type==='mushroom'){
+    bonus+=0.10*beeN;
+  }
+  return bonus;
+}
+function totalProduction(){
+  let t=0;
+  for(const k in state.cells){const c=state.cells[k]; t+=cellProd({...c,pos:k.split(',').map(Number)});}
+  return t;
+}
+function upgradeCost(type,level){return Math.ceil(COST[type]*Math.pow(1.65,level-1));}
+
+function selectType(t){moveFrom=null;closePanel();selectedType=t;setStatus('Choisis une case vide sur le plateau.');render();}
+function cancelAll(){selectedType='';moveFrom=null;closePanel();setStatus('Choisis une cellule à placer.');render();}
+
+function onCellTap(p){
+  const k=key(p);
+  if(moveFrom){
+    if(k!==key(moveFrom) && !state.cells[k]){
+      state.cells[k]=state.cells[key(moveFrom)];
+      delete state.cells[key(moveFrom)];
+      moveFrom=null; save(); setStatus('Cellule déplacée. Les synergies ont été recalculées.'); render();
+    } else { setStatus('Choisis une case libre.'); }
+    return;
+  }
+  if(selectedType){
+    if(state.cells[k]){setStatus("Cette case n'est pas disponible.");return;}
+    const cost=COST[selectedType];
+    if(state.nectar<cost){setStatus('Pas assez de nectar.');return;}
+    state.nectar-=cost;
+    state.cells[k]={type:selectedType,level:1};
+    selectedType=''; save(); setStatus('Cellule placée !'); render();
+    return;
+  }
+  if(state.cells[k]){ openPanel(p); } else { closePanel(); setStatus('Case vide.'); }
+}
+
+function openPanel(p){
+  infoPos=p; const c=state.cells[key(p)];
+  document.getElementById('p-title').textContent=`${NAMES[c.type]} — niveau ${c.level}`;
+  const prod=cellProd({...c,pos:p}), bonus=synergyBonus({...c,pos:p})*100, cost=upgradeCost(c.type,c.level);
+  document.getElementById('p-detail').textContent=
+    `Production : ${prod.toFixed(2)} nectar/s\nBonus de synergie : +${bonus.toFixed(0)} %\nProchaine amélioration : ${c.level>=100?'niveau max':cost+' nectar'}`;
+  document.getElementById('panel').classList.add('show');
+}
+function closePanel(){infoPos=null;document.getElementById('panel').classList.remove('show');}
+function doUpgrade(){
+  if(!infoPos) return;
+  const c=state.cells[key(infoPos)];
+  if(c.level>=100){setStatus('Niveau maximum atteint.');return;}
+  const cost=upgradeCost(c.type,c.level);
+  if(state.nectar<cost){setStatus('Pas assez de nectar.');return;}
+  state.nectar-=cost; c.level++; save(); setStatus('Amélioration effectuée.'); openPanel(infoPos); render();
+}
+function doMove(){
+  if(!infoPos) return;
+  moveFrom=infoPos; closePanel();
+  setStatus('Mode déplacement : touche une case libre.');
+  render();
+}
+function setStatus(t){document.getElementById('status').textContent=t;}
+
+function render(){
+  document.getElementById('nectar').textContent=state.nectar.toFixed(1);
+  document.getElementById('prod').textContent=totalProduction().toFixed(2);
+  const svg=document.getElementById('svg'); svg.innerHTML='';
+  for(const p of allCells()){
+    const [x,y]=toPixel(p); const k=key(p);
+    const pts=[];
+    for(let i=0;i<6;i++){const a=(-90+60*i)*Math.PI/180;pts.push((x+Math.cos(a)*HEX*0.92)+','+(y+Math.sin(a)*HEX*0.92));}
+    const poly=document.createElementNS('http://www.w3.org/2000/svg','polygon');
+    poly.setAttribute('points',pts.join(' '));
+    let cls='hex';
+    if(moveFrom && key(moveFrom)===k) cls+=' active';
+    else if(moveFrom && !state.cells[k]) cls+=' empty-target';
+    poly.setAttribute('class',cls);
+    poly.addEventListener('click',()=>onCellTap(p));
+    svg.appendChild(poly);
+    const c=state.cells[k];
+    if(c){
+      const circle=document.createElementNS('http://www.w3.org/2000/svg','circle');
+      circle.setAttribute('cx',x);circle.setAttribute('cy',y);circle.setAttribute('r',HEX*0.48);
+      circle.setAttribute('fill',getComputedStyle(document.body).getPropertyValue(c.type==='flower'?'--flower':c.type==='mushroom'?'--mushroom':'--bee'));
+      circle.addEventListener('click',()=>onCellTap(p));
+      svg.appendChild(circle);
+      const txt=document.createElementNS('http://www.w3.org/2000/svg','text');
+      txt.setAttribute('x',x);txt.setAttribute('y',y+5);txt.setAttribute('text-anchor','middle');
+      txt.setAttribute('font-size','15');txt.setAttribute('fill','#1E1A16');txt.setAttribute('font-weight','700');
+      txt.textContent=c.type==='flower'?'F':c.type==='mushroom'?'M':'A';
+      txt.style.pointerEvents='none';
+      svg.appendChild(txt);
+      const lvl=document.createElementNS('http://www.w3.org/2000/svg','text');
+      lvl.setAttribute('x',x);lvl.setAttribute('y',y-HEX*0.48-4);lvl.setAttribute('text-anchor','middle');
+      lvl.setAttribute('font-size','11');lvl.setAttribute('fill','#FFF4E5');
+      lvl.textContent=c.level; lvl.style.pointerEvents='none';
+      svg.appendChild(lvl);
+    }
+  }
+}
+
+load(); render();
+setInterval(()=>{const p=totalProduction();if(p>0){state.nectar+=p*0.5;render();}},500);
+setInterval(save,15000);
+window.addEventListener('pagehide',save);
+</script>
+</body>
+</html>
